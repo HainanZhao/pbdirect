@@ -1,0 +1,405 @@
+<!doctype html>
+<!-- Self-contained, no-module version: works via plain file:// double-click.
+     (The original ES-module split of codegen.mjs + browser-demo.html is the
+     production form -- use that when serving over http(s)/a real origin;
+     this file exists purely so the demo also runs with zero server setup.) -->
+<html><head><meta charset="utf-8"><title>pbdirect browser demo (standalone)</title></head>
+<script src="https://cdn.jsdelivr.net/npm/protobufjs@8.7.1/dist/protobuf.min.js" integrity="sha384-566XVSWVr9ff77QZFrc2d78OZTJ0jWJ2Pb1G67uSRbodmO62ib0iFmgkucWZ5OCV" crossorigin="anonymous"></script>
+<body><pre id="out">running...</pre>
+<script>
+'use strict';
+/**
+ * pbdirect: schema-specialised Protobuf decoder generator.
+ *
+ * compile(schema) returns { createState, decode, decodeBatch, getString }.
+ * The generated decode() writes fields straight into preallocated typed-array
+ * state ("structure of arrays") at a caller-supplied slot index. No message
+ * objects, no per-message allocation, unknown fields skipped per wire type
+ * (forward compatible), out-of-order and duplicate fields follow standard
+ * proto3 last-wins semantics.
+ *
+ * Supported field types: uint32, int32, sint32, uint64, int64, sint64,
+ * fixed32, sfixed32, fixed64 (as hi/lo), double, float, bool, enum,
+ * string (lazy: offset+len recorded, decoded on demand), bytes (lazy),
+ * and one level of repeated nested message with scalar fields (bounded
+ * repetition, e.g. depth levels).
+ *
+ * 64-bit integers are decoded into a Float64 fast path when they fit in
+ * 2^53 (always true for realistic seq/size/ticks), with an exact hi/lo
+ * Uint32 pair also available for fixed64 timestamps.
+ */
+
+const WT_VARINT = 0, WT_I64 = 1, WT_LEN = 2, WT_I32 = 5;
+
+function wireTypeOf(t) {
+  switch (t) {
+    case 'uint32': case 'int32': case 'sint32':
+    case 'uint64': case 'int64': case 'sint64':
+    case 'bool': case 'enum': return WT_VARINT;
+    case 'fixed64': case 'sfixed64': case 'double': return WT_I64;
+    case 'fixed32': case 'sfixed32': case 'float': return WT_I32;
+    case 'string': case 'bytes': case 'message': return WT_LEN;
+    default: throw new Error('unsupported type ' + t);
+  }
+}
+
+function stateDecl(fields, prefix, cap, lines) {
+  for (const f of fields) {
+    const n = prefix + f.name;
+    switch (f.type) {
+      case 'uint32': case 'fixed32': case 'enum':
+        lines.push(`${n}: new Uint32Array(${cap}),`); break;
+      case 'int32': case 'sint32': case 'sfixed32':
+        lines.push(`${n}: new Int32Array(${cap}),`); break;
+      case 'bool':
+        lines.push(`${n}: new Uint8Array(${cap}),`); break;
+      case 'float': case 'double':
+      case 'uint64': case 'int64': case 'sint64':
+        lines.push(`${n}: new Float64Array(${cap}),`); break;
+      case 'fixed64': case 'sfixed64':
+        lines.push(`${n}_lo: new Uint32Array(${cap}),`);
+        lines.push(`${n}_hi: new Uint32Array(${cap}),`);
+        lines.push(`${n}: new Float64Array(${cap}),`); break;
+      case 'string': case 'bytes':
+        lines.push(`${n}_off: new Uint32Array(${cap}),`);
+        lines.push(`${n}_len: new Uint32Array(${cap}),`); break;
+      case 'message': {
+        if (!f.repeated || !f.max) throw new Error('nested message must be repeated with max');
+        lines.push(`${prefix}${f.name}_count: new Uint8Array(${cap}),`);
+        stateDecl(f.fields, `${prefix}${f.name}_`, `${cap} * ${f.max}`, lines);
+        break;
+      }
+      default: throw new Error('unsupported type ' + f.type);
+    }
+  }
+}
+
+// Emit the per-field decode statement. `slotExpr` indexes the SoA arrays.
+function fieldCase(f, slotExpr, statePrefix, indent) {
+  const a = `S.${statePrefix}${f.name}`;
+  const pad = ' '.repeat(indent);
+  switch (f.type) {
+    case 'uint32': case 'enum':
+      return `${pad}${a}[${slotExpr}] = readVarint32();`;
+    case 'int32':
+      return `${pad}${a}[${slotExpr}] = readVarint32() | 0;`;
+    case 'sint32':
+      return `${pad}{ const z = readVarint32(); ${a}[${slotExpr}] = (z >>> 1) ^ -(z & 1); }`;
+    case 'bool':
+      return `${pad}${a}[${slotExpr}] = buf[pos++] & 1;`;
+    case 'uint64': case 'int64':
+      return `${pad}${a}[${slotExpr}] = readVarint64f();`;
+    case 'sint64':
+      return `${pad}${a}[${slotExpr}] = readSint64f();`;
+    case 'fixed32':
+      return `${pad}${a}[${slotExpr}] = dv.getUint32(pos, true); pos += 4;`;
+    case 'sfixed32':
+      return `${pad}${a}[${slotExpr}] = dv.getInt32(pos, true); pos += 4;`;
+    case 'float':
+      return `${pad}${a}[${slotExpr}] = dv.getFloat32(pos, true); pos += 4;`;
+    case 'double':
+      return `${pad}${a}[${slotExpr}] = dv.getFloat64(pos, true); pos += 8;`;
+    case 'fixed64': case 'sfixed64':
+      return `${pad}{ const lo = dv.getUint32(pos, true), hi = dv.getUint32(pos + 4, true); pos += 8;\n` +
+             `${pad}  ${a}_lo[${slotExpr}] = lo; ${a}_hi[${slotExpr}] = hi; ${a}[${slotExpr}] = hi * 4294967296 + lo; }`;
+    case 'string': case 'bytes':
+      return `${pad}{ const len = readVarint32(); ${a}_off[${slotExpr}] = pos; ${a}_len[${slotExpr}] = len; pos += len; }`;
+    default:
+      throw new Error('unsupported in fieldCase: ' + f.type);
+  }
+}
+
+function compile(schema) {
+  const cap = 'capacity';
+  const stateLines = [];
+  stateDecl(schema.fields, '', cap, stateLines);
+
+  // ---- generated source ----
+  const src = [];
+  src.push(`'use strict';`);
+  src.push(`let buf = null, dv = null, pos = 0;`);
+  src.push(`function attach(b) { if (b !== buf) { buf = b; dv = new DataView(b.buffer, b.byteOffset, b.byteLength); } }`);
+
+  // varint readers (closure-local, monomorphic, JIT-inlined)
+  src.push(`
+function readVarint32() {
+  let b = buf[pos++]; let v = b & 0x7f;
+  if (b < 0x80) return v;
+  b = buf[pos++]; v |= (b & 0x7f) << 7;  if (b < 0x80) return v >>> 0;
+  b = buf[pos++]; v |= (b & 0x7f) << 14; if (b < 0x80) return v >>> 0;
+  b = buf[pos++]; v |= (b & 0x7f) << 21; if (b < 0x80) return v >>> 0;
+  b = buf[pos++]; v = (v | (b & 0x0f) << 28) >>> 0;
+  while (b >= 0x80) b = buf[pos++]; // tolerate oversized encodings
+  return v;
+}
+function readVarint64f() { // -> Float64, exact up to 2^53
+  let b = buf[pos++]; let lo = b & 0x7f;
+  if (b < 0x80) return lo;
+  b = buf[pos++]; lo |= (b & 0x7f) << 7;  if (b < 0x80) return lo >>> 0;
+  b = buf[pos++]; lo |= (b & 0x7f) << 14; if (b < 0x80) return lo >>> 0;
+  b = buf[pos++]; lo |= (b & 0x7f) << 21; if (b < 0x80) return lo >>> 0;
+  lo = lo >>> 0;
+  let hi = 0, shift = 0;
+  do { b = buf[pos++]; hi |= (b & 0x7f) << shift; shift += 7; } while (b >= 0x80 && shift < 32);
+  return (hi >>> 4 === 0 ? hi >>> 0 : hi >>> 0) * 268435456 + lo; // hi * 2^28
+}
+function readSint64f() {
+  const v = readVarint64f();
+  // zigzag on Float64: even -> v/2, odd -> -(v+1)/2 (exact for |v|<2^53)
+  return v % 2 === 0 ? v / 2 : -(v + 1) / 2;
+}
+function skipField(wt) {
+  switch (wt) {
+    case 0: while (buf[pos++] >= 0x80); break;
+    case 1: pos += 8; break;
+    case 2: pos += readVarint32(); break;
+    case 5: pos += 4; break;
+    default: throw new Error('bad wire type ' + wt);
+  }
+}`);
+
+  // nested message decoders
+  for (const f of schema.fields) {
+    if (f.type !== 'message') continue;
+    const p = `${f.name}_`;
+    const cases = f.fields.map(sf =>
+      `      case ${(sf.no << 3) | wireTypeOf(sf.type)}:\n${fieldCase(sf, 'idx', p, 8)}\n        break;`
+    ).join('\n');
+    src.push(`
+function decode_${f.name}(end, idx) {
+  while (pos < end) {
+    const key = readVarint32();
+    switch (key) {
+${cases}
+      default: skipField(key & 7);
+    }
+  }
+}`);
+  }
+
+  // top-level decoder
+  const topCases = [];
+  for (const f of schema.fields) {
+    const key = (f.no << 3) | wireTypeOf(f.type);
+    if (f.type === 'message') {
+      topCases.push(
+`      case ${key}: {
+        const len = readVarint32();
+        const c = S.${f.name}_count[slot];
+        if (c < ${f.max}) { decode_${f.name}(pos + len, slot * ${f.max} + c); S.${f.name}_count[slot] = c + 1; }
+        else pos += len;
+        break;
+      }`);
+    } else {
+      topCases.push(`      case ${key}:\n${fieldCase(f, 'slot', '', 8)}\n        break;`);
+    }
+  }
+  const resetCounts = schema.fields.filter(f => f.type === 'message')
+    .map(f => `  S.${f.name}_count[slot] = 0;`).join('\n');
+
+  src.push(`
+let S = null;
+function bindState(s) { S = s; }
+function decode(b, offset, length, slot) {
+  attach(b); pos = offset; const end = offset + length;
+${resetCounts}
+  while (pos < end) {
+    const key = readVarint32();
+    switch (key) {
+${topCases.join('\n')}
+      default: skipField(key & 7);
+    }
+  }
+  return pos;
+}
+// frames: Uint32Array of [offset,length] pairs; slots: base slot for ring write
+function decodeBatch(b, frames, nFrames, slotBase, slotMask) {
+  attach(b);
+  for (let i = 0; i < nFrames; i++) {
+    decode(b, frames[2*i], frames[2*i+1], (slotBase + i) & slotMask);
+  }
+}
+return { decode, decodeBatch, bindState };`);
+
+  const factory = new Function(src.join('\n'));
+  const inner = factory();
+
+  const createStateSrc =
+    `return { capacity,\n` + stateLines.map(l => '  ' + l).join('\n') + `\n};`;
+  const createState = new Function('capacity', createStateSrc);
+
+  const td = new TextDecoder();
+  const asciiScratch = [];
+  function getString(state, buf, name, slot) {
+    const off = state[name + '_off'][slot], len = state[name + '_len'][slot];
+    if (len < 24) { // ASCII fast path, no TextDecoder call
+      let s = '', i = off, e = off + len, ok = true;
+      for (; i < e; i++) { const c = buf[i]; if (c > 127) { ok = false; break; } s += String.fromCharCode(c); }
+      if (ok) return s;
+    }
+    return td.decode(buf.subarray(off, off + len));
+  }
+
+  return {
+    createState,
+    bindState: inner.bindState,
+    decode: inner.decode,
+    decodeBatch: inner.decodeBatch,
+    getString,
+    generatedSource: src.join('\n'),
+  };
+}
+
+
+
+
+
+// Schema: realistic TSE-style L1 update (see bench.mjs for the full design
+// rationale -- session states, 特別気配/"special quote", snapshot vs delta).
+const schema = {
+  name: 'TseL1Update',
+  fields: [
+    { no: 1, name: 'seq',   type: 'uint64' },
+    { no: 2, name: 'ts',    type: 'fixed64' },
+    { no: 3, name: 'instr', type: 'uint32' },
+    { no: 4, name: 'kind',  type: 'uint32' },   // 0=DELTA, 1=SNAPSHOT
+    { no: 5, name: 'trade', type: 'message', repeated: true, max: 1, fields: [
+      { no: 1, name: 'price', type: 'sint64' }, { no: 2, name: 'qty', type: 'uint64' } ]},
+    { no: 6, name: 'status', type: 'message', repeated: true, max: 1, fields: [
+      { no: 1, name: 'session', type: 'uint32' }, { no: 2, name: 'specialQ', type: 'bool' }, { no: 3, name: 'specialQPx', type: 'sint64' } ]},
+    { no: 7, name: 'bids', type: 'message', repeated: true, max: 5, fields: [
+      { no: 1, name: 'price', type: 'sint64' }, { no: 2, name: 'qty', type: 'uint64' }, { no: 3, name: 'numOrd', type: 'uint32' } ]},
+    { no: 8, name: 'asks', type: 'message', repeated: true, max: 5, fields: [
+      { no: 1, name: 'price', type: 'sint64' }, { no: 2, name: 'qty', type: 'uint64' }, { no: 3, name: 'numOrd', type: 'uint32' } ]},
+  ],
+};
+const SESSION = { PRE_OPEN:1, OPENING_AUCTION:2, CONTINUOUS:3, CLOSING_AUCTION:4, CLOSED:5 };
+
+// tiny encoder (same as bench)
+class W { constructor(n){this.b=new Uint8Array(n);this.p=0;this.dv=new DataView(this.b.buffer);}
+  v32(x){x>>>=0;while(x>127){this.b[this.p++]=(x&127)|128;x>>>=7;}this.b[this.p++]=x;}
+  v64(x){while(x>127){this.b[this.p++]=(x%128)|128;x=Math.floor(x/128);}this.b[this.p++]=x;}
+  key(no,wt){this.v32((no<<3)|wt);} fixed64(lo,hi){this.dv.setUint32(this.p,lo,true);this.dv.setUint32(this.p+4,hi,true);this.p+=8;}
+  bool(b){this.b[this.p++]=b?1:0;} }
+const zig = n => n>=0 ? 2*n : -2*n-1;
+
+function encodeLevel(w, fieldNo, price, qty, numOrd) {
+  const sub = new W(24);
+  sub.key(1,0); sub.v64(zig(price)); sub.key(2,0); sub.v64(qty); sub.key(3,0); sub.v32(numOrd);
+  w.key(fieldNo,2); w.v32(sub.p); w.b.set(sub.b.subarray(0,sub.p), w.p); w.p += sub.p;
+}
+
+// Realistic mix: mostly single-level deltas, ~1/7 with a trade, a full-depth
+// snapshot every 500 messages, a rare (~1/5000) session/special-quote change.
+const N = 200000, w = new W(N*128), frames = new Uint32Array(N*2);
+const truth = [];
+for (let i=0;i<N;i++){ const start=w.p;
+  const base = 5e6 + (i%9973);
+  const isSnapshot = (i%500)===0, hasTrade = (i%7)===0, hasStatus = (i%4999)===0;
+  const t = {
+    seq: 1e12+i, ts_lo: (i*2654435761)>>>0, ts_hi: 500+(i&3), instr: 7203,
+    kind: isSnapshot ? 1 : 0,
+    trade: hasTrade ? { price: base, qty: 100+(i%50) } : null,
+    status: hasStatus ? {
+      session: [SESSION.PRE_OPEN,SESSION.OPENING_AUCTION,SESSION.CONTINUOUS,SESSION.CLOSING_AUCTION,SESSION.CLOSED][i%5],
+      specialQ: (i%2)===0, specialQPx: base+500,
+    } : null,
+    bids: isSnapshot ? Array.from({length:5},(_,l)=>({price:base-l-1,qty:200-l*10,numOrd:3+l}))
+                     : (i%2===0 ? [{price:base-1,qty:150+(i%40),numOrd:4}] : []),
+    asks: isSnapshot ? Array.from({length:5},(_,l)=>({price:base+l+1,qty:180-l*10,numOrd:2+l}))
+                     : (i%2===1 ? [{price:base+1,qty:130+(i%40),numOrd:3}] : []),
+  };
+  truth.push(t);
+
+  w.key(1,0);w.v64(t.seq); w.key(2,1);w.fixed64(t.ts_lo,t.ts_hi); w.key(3,0);w.v32(t.instr); w.key(4,0);w.v32(t.kind);
+  if (t.trade) { const sub=new W(24); sub.key(1,0);sub.v64(zig(t.trade.price)); sub.key(2,0);sub.v64(t.trade.qty);
+    w.key(5,2); w.v32(sub.p); w.b.set(sub.b.subarray(0,sub.p), w.p); w.p+=sub.p; }
+  if (t.status) { const sub=new W(24); sub.key(1,0);sub.v32(t.status.session); sub.key(2,0);sub.bool(t.status.specialQ); sub.key(3,0);sub.v64(zig(t.status.specialQPx));
+    w.key(6,2); w.v32(sub.p); w.b.set(sub.b.subarray(0,sub.p), w.p); w.p+=sub.p; }
+  for (const lvl of t.bids) encodeLevel(w, 7, lvl.price, lvl.qty, lvl.numOrd);
+  for (const lvl of t.asks) encodeLevel(w, 8, lvl.price, lvl.qty, lvl.numOrd);
+  w.key(99,0);w.v32(7);
+  frames[2*i]=start; frames[2*i+1]=w.p-start;
+}
+const buf = w.b.subarray(0,w.p);
+
+// CAP > N: every message gets its own ring slot, so the correctness pass
+// below can check ALL 200,000 messages with no wraparound overwriting
+// earlier data.
+const CAP = 1<<18, MASK = CAP-1;
+const { createState, bindState, decodeBatch } = compile(schema);
+const state = createState(CAP); bindState(state);
+
+// Full-coverage correctness check: every field of every one of the 200,000
+// messages, including the optional trade/status sub-messages.
+decodeBatch(buf, frames, N, 0, MASK);
+let bad = 0;
+for (let i = 0; i < N; i++) {
+  const t = truth[i];
+  if (state.seq[i] !== t.seq) bad++;
+  if (state.ts_lo[i] !== t.ts_lo || state.ts_hi[i] !== t.ts_hi) bad++;
+  if (state.instr[i] !== t.instr) bad++;
+  if (state.kind[i] !== t.kind) bad++;
+  if (state.trade_count[i] !== (t.trade ? 1 : 0)) bad++;
+  if (t.trade) { if (state.trade_price[i] !== t.trade.price) bad++; if (state.trade_qty[i] !== t.trade.qty) bad++; }
+  if (state.status_count[i] !== (t.status ? 1 : 0)) bad++;
+  if (t.status) {
+    if (state.status_session[i] !== t.status.session) bad++;
+    if (state.status_specialQ[i] !== (t.status.specialQ?1:0)) bad++;
+    if (state.status_specialQPx[i] !== t.status.specialQPx) bad++;
+  }
+  if (state.bids_count[i] !== t.bids.length) bad++;
+  for (let l=0;l<t.bids.length;l++) {
+    if (state.bids_price[i*5+l]!==t.bids[l].price) bad++;
+    if (state.bids_qty[i*5+l]!==t.bids[l].qty) bad++;
+    if (state.bids_numOrd[i*5+l]!==t.bids[l].numOrd) bad++;
+  }
+  if (state.asks_count[i] !== t.asks.length) bad++;
+  for (let l=0;l<t.asks.length;l++) {
+    if (state.asks_price[i*5+l]!==t.asks[l].price) bad++;
+    if (state.asks_qty[i*5+l]!==t.asks[l].qty) bad++;
+    if (state.asks_numOrd[i*5+l]!==t.asks[l].numOrd) bad++;
+  }
+}
+const ok = bad === 0;
+
+const t0 = performance.now();
+decodeBatch(buf, frames, N, 0, MASK);
+const ms = performance.now() - t0;
+
+// ---------------- protobuf.js comparison ----------------
+const root = protobuf.Root.fromJSON({
+  nested: { TseL1Update: { fields: {
+    seq:{type:'uint64',id:1}, ts:{type:'fixed64',id:2}, instr:{type:'uint32',id:3}, kind:{type:'uint32',id:4},
+    trade:{type:'Trade',id:5}, status:{type:'Status',id:6},
+    bids:{rule:'repeated',type:'Level',id:7}, asks:{rule:'repeated',type:'Level',id:8},
+  }, nested: {
+    Trade:{fields:{price:{type:'sint64',id:1},qty:{type:'uint64',id:2}}},
+    Status:{fields:{session:{type:'uint32',id:1},specialQ:{type:'bool',id:2},specialQPx:{type:'sint64',id:3}}},
+    Level:{fields:{price:{type:'sint64',id:1},qty:{type:'uint64',id:2},numOrd:{type:'uint32',id:3}}},
+  }}}
+});
+const Md = root.lookupType('TseL1Update');
+
+// cross-check: protobufjs must decode a pbdirect-encoded frame identically.
+// protobufjs returns Long objects (not plain numbers) for uint64/int64 fields -- coerce before comparing.
+const idx = 7; // i%7===0, guaranteed to carry a trade
+const m0 = Md.decode(buf.subarray(frames[2*idx], frames[2*idx] + frames[2*idx+1]));
+const crossOk = m0.instr === truth[idx].instr && !!m0.trade && Number(m0.trade.qty) === truth[idx].trade.qty;
+
+const t1 = performance.now();
+let acc = 0;
+for (let i = 0; i < N; i++) {
+  const m = Md.decode(buf.subarray(frames[2*i], frames[2*i] + frames[2*i+1]));
+  acc += m.instr;
+}
+const msPbjs = performance.now() - t1;
+if (acc < 0) console.log(acc); // keep decode from being optimized away
+
+document.getElementById('out').textContent =
+  `correctness: ${ok ? `PASS (all ${N.toLocaleString()} messages, every field)` : `FAIL (${bad} mismatches)`} — protobufjs cross-decode: ${crossOk ? 'PASS' : 'FAIL'}\n\n` +
+  `pbdirect:   ${N} msgs in ${ms.toFixed(1)} ms -> ${(N/ms*1000/1e6).toFixed(2)} M msg/s (${(ms/N*10000/10).toFixed(3)}% of one core @ 10k msg/s)\n` +
+  `protobufjs: ${N} msgs in ${msPbjs.toFixed(1)} ms -> ${(N/msPbjs*1000/1e6).toFixed(2)} M msg/s (${(msPbjs/N*10000/10).toFixed(3)}% of one core @ 10k msg/s)\n\n` +
+  `speedup: ${(msPbjs/ms).toFixed(1)}x`;
+
+</script></body></html>
