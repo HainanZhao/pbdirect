@@ -1,0 +1,468 @@
+<!doctype html>
+<!-- Sustained-load test, run for real in a browser tab (not Node):
+     feeds messages in small batches once per animation frame for 10 seconds,
+     at a target rate in the 5k-10k msg/s range, and measures heap growth
+     (plus decode cost via periodic large timed probes -- see PROBE_SIZE
+     below) over that window.
+     CDN variant: protobufjs is loaded from jsDelivr, pinned to the exact
+     version verified against the npm registry, with a SHA-384 Subresource
+     Integrity hash (see browser-demo-cdn.html for the verification this hash
+     is based on). Needs outbound network access to jsdelivr.net; use
+     browser-sustained-demo.html instead on a network that blocks it. -->
+<html><head><meta charset="utf-8"><title>pbdirect sustained-load demo (CDN)</title>
+<style>
+  body { font-family: ui-monospace, monospace; background:#0b0b0f; color:#d8d8e0; padding:20px; }
+  pre { white-space: pre-wrap; font-size: 13px; line-height:1.5; }
+</style>
+</head>
+<body><pre id="out">running 10s sustained load for pbdirect, then 10s for protobufjs -- ~20s total...</pre>
+<script src="https://cdn.jsdelivr.net/npm/protobufjs@8.7.1/dist/protobuf.min.js" integrity="sha384-566XVSWVr9ff77QZFrc2d78OZTJ0jWJ2Pb1G67uSRbodmO62ib0iFmgkucWZ5OCV" crossorigin="anonymous"></script>
+<script>
+'use strict';
+
+/* ---- codegen (same decoder as the rest of this delivery) ---- */
+'use strict';
+/**
+ * pbdirect: schema-specialised Protobuf decoder generator.
+ *
+ * compile(schema) returns { createState, decode, decodeBatch, getString }.
+ * The generated decode() writes fields straight into preallocated typed-array
+ * state ("structure of arrays") at a caller-supplied slot index. No message
+ * objects, no per-message allocation, unknown fields skipped per wire type
+ * (forward compatible), out-of-order and duplicate fields follow standard
+ * proto3 last-wins semantics.
+ *
+ * Supported field types: uint32, int32, sint32, uint64, int64, sint64,
+ * fixed32, sfixed32, fixed64 (as hi/lo), double, float, bool, enum,
+ * string (lazy: offset+len recorded, decoded on demand), bytes (lazy),
+ * and one level of repeated nested message with scalar fields (bounded
+ * repetition, e.g. depth levels).
+ *
+ * 64-bit integers are decoded into a Float64 fast path when they fit in
+ * 2^53 (always true for realistic seq/size/ticks), with an exact hi/lo
+ * Uint32 pair also available for fixed64 timestamps.
+ */
+
+const WT_VARINT = 0, WT_I64 = 1, WT_LEN = 2, WT_I32 = 5;
+
+function wireTypeOf(t) {
+  switch (t) {
+    case 'uint32': case 'int32': case 'sint32':
+    case 'uint64': case 'int64': case 'sint64':
+    case 'bool': case 'enum': return WT_VARINT;
+    case 'fixed64': case 'sfixed64': case 'double': return WT_I64;
+    case 'fixed32': case 'sfixed32': case 'float': return WT_I32;
+    case 'string': case 'bytes': case 'message': return WT_LEN;
+    default: throw new Error('unsupported type ' + t);
+  }
+}
+
+function stateDecl(fields, prefix, cap, lines) {
+  for (const f of fields) {
+    const n = prefix + f.name;
+    switch (f.type) {
+      case 'uint32': case 'fixed32': case 'enum':
+        lines.push(`${n}: new Uint32Array(${cap}),`); break;
+      case 'int32': case 'sint32': case 'sfixed32':
+        lines.push(`${n}: new Int32Array(${cap}),`); break;
+      case 'bool':
+        lines.push(`${n}: new Uint8Array(${cap}),`); break;
+      case 'float': case 'double':
+      case 'uint64': case 'int64': case 'sint64':
+        lines.push(`${n}: new Float64Array(${cap}),`); break;
+      case 'fixed64': case 'sfixed64':
+        lines.push(`${n}_lo: new Uint32Array(${cap}),`);
+        lines.push(`${n}_hi: new Uint32Array(${cap}),`);
+        lines.push(`${n}: new Float64Array(${cap}),`); break;
+      case 'string': case 'bytes':
+        lines.push(`${n}_off: new Uint32Array(${cap}),`);
+        lines.push(`${n}_len: new Uint32Array(${cap}),`); break;
+      case 'message': {
+        if (!f.repeated || !f.max) throw new Error('nested message must be repeated with max');
+        lines.push(`${prefix}${f.name}_count: new Uint8Array(${cap}),`);
+        stateDecl(f.fields, `${prefix}${f.name}_`, `${cap} * ${f.max}`, lines);
+        break;
+      }
+      default: throw new Error('unsupported type ' + f.type);
+    }
+  }
+}
+
+// Emit the per-field decode statement. `slotExpr` indexes the SoA arrays.
+function fieldCase(f, slotExpr, statePrefix, indent) {
+  const a = `S.${statePrefix}${f.name}`;
+  const pad = ' '.repeat(indent);
+  switch (f.type) {
+    case 'uint32': case 'enum':
+      return `${pad}${a}[${slotExpr}] = readVarint32();`;
+    case 'int32':
+      return `${pad}${a}[${slotExpr}] = readVarint32() | 0;`;
+    case 'sint32':
+      return `${pad}{ const z = readVarint32(); ${a}[${slotExpr}] = (z >>> 1) ^ -(z & 1); }`;
+    case 'bool':
+      return `${pad}${a}[${slotExpr}] = buf[pos++] & 1;`;
+    case 'uint64': case 'int64':
+      return `${pad}${a}[${slotExpr}] = readVarint64f();`;
+    case 'sint64':
+      return `${pad}${a}[${slotExpr}] = readSint64f();`;
+    case 'fixed32':
+      return `${pad}${a}[${slotExpr}] = dv.getUint32(pos, true); pos += 4;`;
+    case 'sfixed32':
+      return `${pad}${a}[${slotExpr}] = dv.getInt32(pos, true); pos += 4;`;
+    case 'float':
+      return `${pad}${a}[${slotExpr}] = dv.getFloat32(pos, true); pos += 4;`;
+    case 'double':
+      return `${pad}${a}[${slotExpr}] = dv.getFloat64(pos, true); pos += 8;`;
+    case 'fixed64': case 'sfixed64':
+      return `${pad}{ const lo = dv.getUint32(pos, true), hi = dv.getUint32(pos + 4, true); pos += 8;\n` +
+             `${pad}  ${a}_lo[${slotExpr}] = lo; ${a}_hi[${slotExpr}] = hi; ${a}[${slotExpr}] = hi * 4294967296 + lo; }`;
+    case 'string': case 'bytes':
+      return `${pad}{ const len = readVarint32(); ${a}_off[${slotExpr}] = pos; ${a}_len[${slotExpr}] = len; pos += len; }`;
+    default:
+      throw new Error('unsupported in fieldCase: ' + f.type);
+  }
+}
+
+function compile(schema) {
+  const cap = 'capacity';
+  const stateLines = [];
+  stateDecl(schema.fields, '', cap, stateLines);
+
+  // ---- generated source ----
+  const src = [];
+  src.push(`'use strict';`);
+  src.push(`let buf = null, dv = null, pos = 0;`);
+  src.push(`function attach(b) { if (b !== buf) { buf = b; dv = new DataView(b.buffer, b.byteOffset, b.byteLength); } }`);
+
+  // varint readers (closure-local, monomorphic, JIT-inlined)
+  src.push(`
+function readVarint32() {
+  let b = buf[pos++]; let v = b & 0x7f;
+  if (b < 0x80) return v;
+  b = buf[pos++]; v |= (b & 0x7f) << 7;  if (b < 0x80) return v >>> 0;
+  b = buf[pos++]; v |= (b & 0x7f) << 14; if (b < 0x80) return v >>> 0;
+  b = buf[pos++]; v |= (b & 0x7f) << 21; if (b < 0x80) return v >>> 0;
+  b = buf[pos++]; v = (v | (b & 0x0f) << 28) >>> 0;
+  while (b >= 0x80) b = buf[pos++]; // tolerate oversized encodings
+  return v;
+}
+function readVarint64f() { // -> Float64, exact up to 2^53
+  let b = buf[pos++]; let lo = b & 0x7f;
+  if (b < 0x80) return lo;
+  b = buf[pos++]; lo |= (b & 0x7f) << 7;  if (b < 0x80) return lo >>> 0;
+  b = buf[pos++]; lo |= (b & 0x7f) << 14; if (b < 0x80) return lo >>> 0;
+  b = buf[pos++]; lo |= (b & 0x7f) << 21; if (b < 0x80) return lo >>> 0;
+  lo = lo >>> 0;
+  let hi = 0, shift = 0;
+  do { b = buf[pos++]; hi |= (b & 0x7f) << shift; shift += 7; } while (b >= 0x80 && shift < 32);
+  return (hi >>> 4 === 0 ? hi >>> 0 : hi >>> 0) * 268435456 + lo; // hi * 2^28
+}
+function readSint64f() {
+  const v = readVarint64f();
+  // zigzag on Float64: even -> v/2, odd -> -(v+1)/2 (exact for |v|<2^53)
+  return v % 2 === 0 ? v / 2 : -(v + 1) / 2;
+}
+function skipField(wt) {
+  switch (wt) {
+    case 0: while (buf[pos++] >= 0x80); break;
+    case 1: pos += 8; break;
+    case 2: pos += readVarint32(); break;
+    case 5: pos += 4; break;
+    default: throw new Error('bad wire type ' + wt);
+  }
+}`);
+
+  // nested message decoders
+  for (const f of schema.fields) {
+    if (f.type !== 'message') continue;
+    const p = `${f.name}_`;
+    const cases = f.fields.map(sf =>
+      `      case ${(sf.no << 3) | wireTypeOf(sf.type)}:\n${fieldCase(sf, 'idx', p, 8)}\n        break;`
+    ).join('\n');
+    src.push(`
+function decode_${f.name}(end, idx) {
+  while (pos < end) {
+    const key = readVarint32();
+    switch (key) {
+${cases}
+      default: skipField(key & 7);
+    }
+  }
+}`);
+  }
+
+  // top-level decoder
+  const topCases = [];
+  for (const f of schema.fields) {
+    const key = (f.no << 3) | wireTypeOf(f.type);
+    if (f.type === 'message') {
+      topCases.push(
+`      case ${key}: {
+        const len = readVarint32();
+        const c = S.${f.name}_count[slot];
+        if (c < ${f.max}) { decode_${f.name}(pos + len, slot * ${f.max} + c); S.${f.name}_count[slot] = c + 1; }
+        else pos += len;
+        break;
+      }`);
+    } else {
+      topCases.push(`      case ${key}:\n${fieldCase(f, 'slot', '', 8)}\n        break;`);
+    }
+  }
+  const resetCounts = schema.fields.filter(f => f.type === 'message')
+    .map(f => `  S.${f.name}_count[slot] = 0;`).join('\n');
+
+  src.push(`
+let S = null;
+function bindState(s) { S = s; }
+function decode(b, offset, length, slot) {
+  attach(b); pos = offset; const end = offset + length;
+${resetCounts}
+  while (pos < end) {
+    const key = readVarint32();
+    switch (key) {
+${topCases.join('\n')}
+      default: skipField(key & 7);
+    }
+  }
+  return pos;
+}
+// frames: Uint32Array of [offset,length] pairs; slots: base slot for ring write
+function decodeBatch(b, frames, nFrames, slotBase, slotMask) {
+  attach(b);
+  for (let i = 0; i < nFrames; i++) {
+    decode(b, frames[2*i], frames[2*i+1], (slotBase + i) & slotMask);
+  }
+}
+return { decode, decodeBatch, bindState };`);
+
+  const factory = new Function(src.join('\n'));
+  const inner = factory();
+
+  const createStateSrc =
+    `return { capacity,\n` + stateLines.map(l => '  ' + l).join('\n') + `\n};`;
+  const createState = new Function('capacity', createStateSrc);
+
+  const td = new TextDecoder();
+  const asciiScratch = [];
+  function getString(state, buf, name, slot) {
+    const off = state[name + '_off'][slot], len = state[name + '_len'][slot];
+    if (len < 24) { // ASCII fast path, no TextDecoder call
+      let s = '', i = off, e = off + len, ok = true;
+      for (; i < e; i++) { const c = buf[i]; if (c > 127) { ok = false; break; } s += String.fromCharCode(c); }
+      if (ok) return s;
+    }
+    return td.decode(buf.subarray(off, off + len));
+  }
+
+  return {
+    createState,
+    bindState: inner.bindState,
+    decode: inner.decode,
+    decodeBatch: inner.decodeBatch,
+    getString,
+    generatedSource: src.join('\n'),
+  };
+}
+
+
+
+
+/* ---- schema + tiny encoder, same shape used throughout this delivery ---- */
+const schema = {
+  name: 'TseL1Update',
+  fields: [
+    { no: 1, name: 'seq',   type: 'uint64' },
+    { no: 2, name: 'ts',    type: 'fixed64' },
+    { no: 3, name: 'instr', type: 'uint32' },
+    { no: 4, name: 'kind',  type: 'uint32' },
+    { no: 5, name: 'trade', type: 'message', repeated: true, max: 1, fields: [
+      { no: 1, name: 'price', type: 'sint64' }, { no: 2, name: 'qty', type: 'uint64' } ]},
+    { no: 6, name: 'status', type: 'message', repeated: true, max: 1, fields: [
+      { no: 1, name: 'session', type: 'uint32' }, { no: 2, name: 'specialQ', type: 'bool' }, { no: 3, name: 'specialQPx', type: 'sint64' } ]},
+    { no: 7, name: 'bids', type: 'message', repeated: true, max: 5, fields: [
+      { no: 1, name: 'price', type: 'sint64' }, { no: 2, name: 'qty', type: 'uint64' }, { no: 3, name: 'numOrd', type: 'uint32' } ]},
+    { no: 8, name: 'asks', type: 'message', repeated: true, max: 5, fields: [
+      { no: 1, name: 'price', type: 'sint64' }, { no: 2, name: 'qty', type: 'uint64' }, { no: 3, name: 'numOrd', type: 'uint32' } ]},
+  ],
+};
+const SESSION = { PRE_OPEN:1, OPENING_AUCTION:2, CONTINUOUS:3, CLOSING_AUCTION:4, CLOSED:5 };
+class W { constructor(n){this.b=new Uint8Array(n);this.p=0;this.dv=new DataView(this.b.buffer);}
+  v32(x){x>>>=0;while(x>127){this.b[this.p++]=(x&127)|128;x>>>=7;}this.b[this.p++]=x;}
+  v64(x){while(x>127){this.b[this.p++]=(x%128)|128;x=Math.floor(x/128);}this.b[this.p++]=x;}
+  key(no,wt){this.v32((no<<3)|wt);} fixed64(lo,hi){this.dv.setUint32(this.p,lo,true);this.dv.setUint32(this.p+4,hi,true);this.p+=8;}
+  bool(b){this.b[this.p++]=b?1:0;} }
+const zig = n => n>=0 ? 2*n : -2*n-1;
+
+function encodeLevel(w, fieldNo, price, qty, numOrd) {
+  const sub = new W(24);
+  sub.key(1,0); sub.v64(zig(price)); sub.key(2,0); sub.v64(qty); sub.key(3,0); sub.v32(numOrd);
+  w.key(fieldNo,2); w.v32(sub.p); w.b.set(sub.b.subarray(0,sub.p), w.p); w.p += sub.p;
+}
+
+function makeFrames(N) {
+  const w = new W(N*128), frames = new Uint32Array(N*2);
+  for (let i=0;i<N;i++){ const start=w.p;
+    const base = 5e6 + (i%9973);
+    const isSnapshot = (i%500)===0, hasTrade = (i%7)===0, hasStatus = (i%4999)===0;
+    w.key(1,0);w.v64(1e12+i); w.key(2,1);w.fixed64(i>>>0,500+(i&3)); w.key(3,0);w.v32(7203);
+    w.key(4,0);w.v32(isSnapshot?1:0);
+    if (hasTrade) { const sub=new W(24); sub.key(1,0);sub.v64(zig(base)); sub.key(2,0);sub.v64(100+(i%50));
+      w.key(5,2); w.v32(sub.p); w.b.set(sub.b.subarray(0,sub.p), w.p); w.p+=sub.p; }
+    if (hasStatus) { const sub=new W(24);
+      sub.key(1,0);sub.v32([SESSION.PRE_OPEN,SESSION.OPENING_AUCTION,SESSION.CONTINUOUS,SESSION.CLOSING_AUCTION,SESSION.CLOSED][i%5]);
+      sub.key(2,0);sub.bool((i%2)===0); sub.key(3,0);sub.v64(zig(base+500));
+      w.key(6,2); w.v32(sub.p); w.b.set(sub.b.subarray(0,sub.p), w.p); w.p+=sub.p; }
+    if (isSnapshot) {
+      for (let l=0;l<5;l++) encodeLevel(w, 7, base-l-1, 200-l*10, 3+l);
+      for (let l=0;l<5;l++) encodeLevel(w, 8, base+l+1, 180-l*10, 2+l);
+    } else {
+      if (i%2===0) encodeLevel(w, 7, base-1, 150+(i%40), 4);
+      else encodeLevel(w, 8, base+1, 130+(i%40), 3);
+    }
+    w.key(99,0);w.v32(7);
+    frames[2*i]=start; frames[2*i+1]=w.p-start; }
+  return { buf: w.b.subarray(0,w.p), frames };
+}
+
+const POOL = 200000;
+const { buf, frames } = makeFrames(POOL);
+
+const CAP = 1<<12, MASK = CAP-1;
+const { createState, bindState, decode } = compile(schema);
+const state = createState(CAP); bindState(state);
+
+const root = protobuf.Root.fromJSON({
+  nested: { TseL1Update: { fields: {
+    seq:{type:'uint64',id:1}, ts:{type:'fixed64',id:2}, instr:{type:'uint32',id:3}, kind:{type:'uint32',id:4},
+    trade:{type:'Trade',id:5}, status:{type:'Status',id:6},
+    bids:{rule:'repeated',type:'Level',id:7}, asks:{rule:'repeated',type:'Level',id:8},
+  }, nested: {
+    Trade:{fields:{price:{type:'sint64',id:1},qty:{type:'uint64',id:2}}},
+    Status:{fields:{session:{type:'uint32',id:1},specialQ:{type:'bool',id:2},specialQPx:{type:'sint64',id:3}}},
+    Level:{fields:{price:{type:'sint64',id:1},qty:{type:'uint64',id:2},numOrd:{type:'uint32',id:3}}},
+  }}}
+});
+const Md = root.lookupType('TseL1Update');
+
+const hasHeap = typeof performance.memory === 'object' && performance.memory !== null;
+
+const PROBE_SIZE = 5000; // large enough that even a single timed span is comfortably above browser timer-clamp resolution
+
+// Runs for `durationMs`, decoding a batch sized to hit `ratePerSec` once per
+// animation frame. Primary measurement is heap growth over time (sampled
+// roughly once per second, so the shape of the curve is visible -- flat,
+// sawtooth, or climbing -- not just a single before/after delta). Decode
+// cost per message is also sampled once per second via a large timed burst
+// (see PROBE_SIZE note above tick()).
+function runSustained(name, decodeOneFn, durationMs, ratePerSec) {
+  return new Promise((resolve) => {
+    let cursor = 0, totalMsgs = 0, frameCount = 0;
+    const heapSeries = []; // [{tSec, heapMB}, ...]
+    const decodeSeries = []; // [{tSec, usPerMsg}, ...]
+    let lastFrameT = null, lastHeapSampleT = 0, lastProbeT = 0;
+    const t0 = performance.now();
+    if (hasHeap) heapSeries.push({ tSec: 0, heapMB: performance.memory.usedJSHeapSize / 1e6 });
+
+    function tick(now) {
+      const dt = lastFrameT !== null ? (now - lastFrameT) : 16.67;
+      lastFrameT = now;
+      frameCount++;
+
+      const elapsedS = (now - t0) / 1000;
+      if (elapsedS >= durationMs / 1000) { finish(); return; }
+
+      const msgsThisFrame = Math.max(1, Math.round(ratePerSec * dt / 1000));
+      for (let i = 0; i < msgsThisFrame; i++) {
+        const off = frames[2*cursor], len = frames[2*cursor+1];
+        decodeOneFn(off, len, totalMsgs & MASK);
+        cursor = (cursor + 1) % POOL;
+        totalMsgs++;
+      }
+
+      if (hasHeap && elapsedS - lastHeapSampleT >= 1.0) {
+        heapSeries.push({ tSec: elapsedS, heapMB: performance.memory.usedJSHeapSize / 1e6 });
+        lastHeapSampleT = elapsedS;
+      }
+
+      // performance.now() is deliberately low-resolution in browsers (a
+      // post-Spectre mitigation, commonly clamped to ~100us in Chrome) --
+      // timing the ~167 msgs/frame this loop normally decodes falls below
+      // that floor and produces meaningless zeros (see the earlier "p50
+      // looks funny" investigation). Fix: once per second, decode a much
+      // larger dedicated burst (PROBE_SIZE messages, comfortably above the
+      // clamp) in one continuous timed span, using the exact same decoder
+      // that's been running continuously -- this doesn't measure something
+      // different, it just measures the same thing over a big enough
+      // interval for performance.now() to resolve reliably.
+      if (elapsedS - lastProbeT >= 1.0) {
+        const probeStart = performance.now();
+        for (let k = 0; k < PROBE_SIZE; k++) {
+          const off = frames[2*cursor], len = frames[2*cursor+1];
+          decodeOneFn(off, len, totalMsgs & MASK);
+          cursor = (cursor + 1) % POOL;
+          totalMsgs++;
+        }
+        const probeUs = (performance.now() - probeStart) * 1000;
+        decodeSeries.push({ tSec: elapsedS, usPerMsg: probeUs / PROBE_SIZE });
+        lastProbeT = elapsedS;
+      }
+      requestAnimationFrame(tick);
+    }
+
+    function finish() {
+      if (hasHeap) heapSeries.push({ tSec: (performance.now()-t0)/1000, heapMB: performance.memory.usedJSHeapSize / 1e6 });
+      const usValues = decodeSeries.map(s => s.usPerMsg);
+      resolve({
+        name, totalMsgs, frames: frameCount,
+        wallS: (performance.now() - t0) / 1000,
+        heapSeries,
+        heapGrowthMB: hasHeap ? heapSeries[heapSeries.length-1].heapMB - heapSeries[0].heapMB : null,
+        heapPeakMB: hasHeap ? Math.max(...heapSeries.map(s => s.heapMB)) : null,
+        decodeSeries,
+        decodeAvgUs: usValues.length ? usValues.reduce((a,b)=>a+b,0)/usValues.length : null,
+        decodeMinUs: usValues.length ? Math.min(...usValues) : null,
+        decodeMaxUs: usValues.length ? Math.max(...usValues) : null,
+      });
+    }
+    requestAnimationFrame(tick);
+  });
+}
+
+function fmt(r) {
+  const decodeLine = r.decodeAvgUs === null ? '' :
+    `  decode cost/msg: avg=${r.decodeAvgUs.toFixed(3)}us  min=${r.decodeMinUs.toFixed(3)}us  max=${r.decodeMaxUs.toFixed(3)}us  (${r.decodeSeries.length} timed probes of ${PROBE_SIZE.toLocaleString()} msgs each, 1/sec)\n  decode over time: ${r.decodeSeries.map(s=>`${s.tSec.toFixed(1)}s:${s.usPerMsg.toFixed(3)}us`).join('  ')}\n`;
+  if (!hasHeap) {
+    return (
+`${r.name}
+  messages:  ${r.totalMsgs.toLocaleString()} over ${r.wallS.toFixed(2)}s across ${r.frames} animation frames
+${decodeLine}  heap:      performance.memory unavailable in this browser (Chromium-only API)
+`);
+  }
+  const curve = r.heapSeries.map(s => `${s.tSec.toFixed(1)}s:${s.heapMB.toFixed(1)}MB`).join('  ');
+  return (
+`${r.name}
+  messages:  ${r.totalMsgs.toLocaleString()} over ${r.wallS.toFixed(2)}s across ${r.frames} animation frames
+${decodeLine}  heap growth: ${r.heapSeries[0].heapMB.toFixed(1)}MB -> ${r.heapSeries[r.heapSeries.length-1].heapMB.toFixed(1)}MB  (+${r.heapGrowthMB.toFixed(1)}MB over the run, peak ${r.heapPeakMB.toFixed(1)}MB)
+  heap over time: ${curve}
+`);
+}
+
+(async () => {
+  const RATE = 10000, DURATION = 10000;
+  const out = document.getElementById('out');
+  out.textContent = `Running pbdirect for ${DURATION/1000}s at ~${RATE.toLocaleString()} msg/s...`;
+
+  const r1 = await runSustained('pbdirect', (off,len,slot) => decode(buf, off, len, slot), DURATION, RATE);
+  out.textContent = fmt(r1) + `\nRunning protobufjs for ${DURATION/1000}s at ~${RATE.toLocaleString()} msg/s...`;
+
+  await new Promise(r => setTimeout(r, 300));
+
+  const r2 = await runSustained('protobufjs', (off,len) => { const m = Md.decode(buf.subarray(off, off+len)); return m.instr; }, DURATION, RATE);
+
+  const summary = hasHeap
+    ? `\nheap growth ratio (protobufjs / pbdirect): ${(r2.heapGrowthMB / Math.max(0.01, r1.heapGrowthMB)).toFixed(1)}x`
+    : '\n(heap comparison unavailable -- open this page in Chrome/Edge to see it)';
+  out.textContent = fmt(r1) + '\n' + fmt(r2) + summary;
+})();
+</script>
+</body></html>
